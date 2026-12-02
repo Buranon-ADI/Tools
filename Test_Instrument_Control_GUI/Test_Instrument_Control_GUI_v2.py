@@ -9,6 +9,62 @@ from ttkbootstrap.dialogs import Messagebox
 import pyvisa
 
 
+# Post-build shrink so build code keeps normal-size layout values.
+# Derived "QA.*" styles inherit from the ttkbootstrap styles without changing other windows.
+def compact_widgets(root, font_size: int = 7, btn_padding: tuple = (4, 1), pad_scale: float = 0.5):
+    style = ttk.Style.get_instance()
+    base_font = ("Segoe UI", font_size)
+    style.configure("QA.TEntry", padding=2)
+    configured = set()
+
+    def derive(widget, default):
+        name = f"QA.{widget.cget('style') or default}"
+        if name not in configured:
+            opts = {"font": base_font}
+            if default == "TButton":
+                opts["padding"] = btn_padding
+            style.configure(name, **opts)
+            configured.add(name)
+        widget.configure(style=name)
+
+    def shrink(pad):
+        vals = pad if isinstance(pad, (tuple, list)) else str(pad).split()
+        return tuple(int(int(str(p)) * pad_scale) for p in vals)
+
+    def walk(w):
+        cls = w.winfo_class()
+        if cls in ("TButton", "TCheckbutton"):
+            derive(w, cls)
+        elif cls == "TLabel":
+            f = w.cget("font")
+            if f:
+                a = tkfont.Font(font=f).actual()
+                w.configure(font=(a["family"], max(abs(a["size"]) - 2, font_size), a["weight"]))
+            else:
+                w.configure(font=base_font)
+        elif cls == "TEntry":
+            w.configure(font=base_font, style="QA.TEntry")
+        elif cls == "Labelframe":
+            w.configure(font=("Segoe UI", font_size + 1, "bold"))
+        elif cls == "TLabelframe":
+            style.configure("QA.TLabelframe.Label", font=("Segoe UI", font_size + 1, "bold"))
+            w.configure(style="QA.TLabelframe")
+        if cls in ("TFrame", "TLabelframe"):
+            pad = w.cget("padding")
+            if pad:
+                w.configure(padding=shrink(pad))
+        if w.winfo_manager() == "pack":
+            info = w.pack_info()
+            w.pack_configure(padx=shrink(info["padx"]), pady=shrink(info["pady"]))
+        elif w.winfo_manager() == "grid":
+            info = w.grid_info()
+            w.grid_configure(padx=shrink(info["padx"]), pady=shrink(info["pady"]))
+        for child in w.winfo_children():
+            walk(child)
+
+    walk(root)
+
+
 class DeviceDetector:
     # A wedged USBTMC device (seen on PLZ664WA) blocks inside NI-VISA and ignores the VISA timeout,
     # so each probe runs in its own thread and is abandoned after this many seconds.
@@ -151,10 +207,8 @@ class DetectSummaryWindow:
 
         self.window = ttk.Toplevel(parent)
         self.window.title("ADTH Application Bench Instrument Control")
-        self.window.geometry("700x580")
         self.window.resizable(True, True)
         self.window.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._center_window(self.window, 700, 580)
 
         main_frame = ttk.Frame(self.window, padding=20)
         main_frame.pack(fill=BOTH, expand=True)
@@ -175,6 +229,7 @@ class DetectSummaryWindow:
         scroll_frame.pack(fill=BOTH, expand=True)
 
         canvas = ttk.Canvas(scroll_frame, highlightthickness=0)
+        self.list_canvas = canvas
         scrollbar = ttk.Scrollbar(scroll_frame, orient=VERTICAL, command=canvas.yview)
         self.inner_frame = ttk.Frame(canvas)
 
@@ -188,19 +243,12 @@ class DetectSummaryWindow:
         canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", lambda ev: canvas.yview_scroll(-ev.delta // 120, "units")))
         canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
 
+        self.rows_frame = ttk.Frame(self.inner_frame)
+        self.rows_frame.pack(fill=X)
         self._populate_results()
 
-        if found < total:
-            ttk.Label(
-                main_frame,
-                text="Some devices were not found. Check connections and device_config.txt.",
-                font=("Segoe UI", 9),
-                bootstyle="danger",
-                wraplength=540
-            ).pack(anchor=W, pady=(10, 0))
-
-        btn_frame = ttk.Frame(main_frame)
-        btn_frame.pack(fill=X, pady=(12, 0))
+        btn_frame = ttk.Frame(self.inner_frame)
+        btn_frame.pack(fill=X, padx=4, pady=(12, 0))
 
         ttk.Button(
             btn_frame, text="Open device_config.txt",
@@ -228,6 +276,15 @@ class DetectSummaryWindow:
                 bootstyle="success",
                 command=self.on_open_quick_actions
             ).pack(side=RIGHT, padx=(0, 8))
+
+        compact_widgets(self.window)
+        self._fit_window()
+
+    def _fit_window(self):
+        self.window.update_idletasks()
+        self.list_canvas.configure(width=self.inner_frame.winfo_reqwidth(), height=self.inner_frame.winfo_reqheight())
+        self.window.update_idletasks()
+        self._center_window(self.window, self.window.winfo_reqwidth(), self.window.winfo_reqheight())
 
     def _build_system_manager(self, parent):
         sm_available = (
@@ -438,7 +495,7 @@ class DetectSummaryWindow:
                 ordered_items.append((key, val))
 
         for tab_name, keyword in ordered_items:
-            row = ttk.Frame(self.inner_frame, padding=(0, 4))
+            row = ttk.Frame(self.rows_frame, padding=(0, 4))
             row.pack(fill=X, padx=4)
 
             display_name = DISPLAY_NAMES.get(tab_name, tab_name.replace("_", " ").title())
@@ -454,7 +511,7 @@ class DetectSummaryWindow:
                         command=lambda tn=tab_name: self._open_device(tn)
                     )
                     open_btn.pack(side=RIGHT, padx=(8, 0))
-                detail_frame = ttk.Frame(self.inner_frame, padding=(44, 0, 0, 4))
+                detail_frame = ttk.Frame(self.rows_frame, padding=(44, 0, 0, 4))
                 detail_frame.pack(fill=X, padx=4)
                 ttk.Label(detail_frame, text=resource, font=("Segoe UI", 9), bootstyle="secondary").pack(anchor=W)
                 idn_short = idn if len(idn) < 70 else idn[:67] + "..."
@@ -471,16 +528,26 @@ class DetectSummaryWindow:
                     )
                     open_btn.pack(side=RIGHT, padx=(8, 0))
 
-            ttk.Separator(self.inner_frame, bootstyle="secondary").pack(fill=X, padx=4, pady=2)
+            ttk.Separator(self.rows_frame, bootstyle="secondary").pack(fill=X, padx=4, pady=2)
+
+        if len(self.detected) < len(self.config):
+            ttk.Label(
+                self.rows_frame,
+                text="Some devices were not found. Check connections and device_config.txt.",
+                font=("Segoe UI", 9),
+                bootstyle="danger",
+                wraplength=540
+            ).pack(anchor=W, padx=4, pady=(10, 0))
 
     def _rescan(self):
         if self.on_rescan:
             new_detected = self.on_rescan()
             if new_detected is not None:
                 self.detected = new_detected
-                for widget in self.inner_frame.winfo_children():
+                for widget in self.rows_frame.winfo_children():
                     widget.destroy()
                 self._populate_results()
+                compact_widgets(self.rows_frame)
 
     def _open_device(self, tab_name):
         if self.on_open_device:
@@ -3874,57 +3941,8 @@ class QuickActionsWindow:
         self.window.update_idletasks()
         self._center_window(self.window, self.window.winfo_reqwidth(), self.window.winfo_reqheight())
 
-    # Post-build shrink so the build methods keep their normal-size layout values.
-    # Derived "QA.*" styles inherit from the ttkbootstrap styles without changing other windows.
     def _compact(self):
-        style = ttk.Style.get_instance()
-        base_font = ("Segoe UI", self.FONT_SIZE)
-        style.configure("QA.TEntry", padding=2)
-        configured = set()
-
-        def derive(widget, default):
-            name = f"QA.{widget.cget('style') or default}"
-            if name not in configured:
-                opts = {"font": base_font}
-                if default == "TButton":
-                    opts["padding"] = self.BTN_PADDING
-                style.configure(name, **opts)
-                configured.add(name)
-            widget.configure(style=name)
-
-        def shrink(pad):
-            vals = pad if isinstance(pad, (tuple, list)) else str(pad).split()
-            return tuple(int(int(str(p)) * self.PAD_SCALE) for p in vals)
-
-        def walk(w):
-            cls = w.winfo_class()
-            if cls in ("TButton", "TCheckbutton"):
-                derive(w, cls)
-            elif cls == "TLabel":
-                f = w.cget("font")
-                if f:
-                    a = tkfont.Font(font=f).actual()
-                    w.configure(font=(a["family"], max(abs(a["size"]) - 2, self.FONT_SIZE), a["weight"]))
-                else:
-                    w.configure(font=base_font)
-            elif cls == "TEntry":
-                w.configure(font=base_font, style="QA.TEntry")
-            elif cls == "Labelframe":
-                w.configure(font=("Segoe UI", self.FONT_SIZE + 1, "bold"))
-            elif cls == "TFrame":
-                pad = w.cget("padding")
-                if pad:
-                    w.configure(padding=shrink(pad))
-            if w.winfo_manager() == "pack":
-                info = w.pack_info()
-                w.pack_configure(padx=shrink(info["padx"]), pady=shrink(info["pady"]))
-            elif w.winfo_manager() == "grid":
-                info = w.grid_info()
-                w.grid_configure(padx=shrink(info["padx"]), pady=shrink(info["pady"]))
-            for child in w.winfo_children():
-                walk(child)
-
-        walk(self.window)
+        compact_widgets(self.window, self.FONT_SIZE, self.BTN_PADDING, self.PAD_SCALE)
 
     def _build_connection_bar(self, parent):
         btn_row = ttk.Frame(parent)
@@ -4742,7 +4760,8 @@ class QuickActionsWindow:
 
 
 class InstrumentGUIv2:
-    def __init__(self):
+    def __init__(self, auto_frequent_use=False):
+        self.auto_frequent_use = auto_frequent_use
         self.root = ttk.Window(
             title="ADTH Bench Control v2",
             themename="darkly",
@@ -4784,6 +4803,8 @@ class InstrumentGUIv2:
         progress.start_scan()
         progress.window.wait_window()
         self.detected = progress.detected
+        if self.auto_frequent_use:
+            self.root.after(500, self._open_quick_actions)
         self._show_summary()
 
     def _show_summary(self):
@@ -4868,5 +4889,5 @@ class InstrumentGUIv2:
 
 
 if __name__ == "__main__":
-    app = InstrumentGUIv2()
+    app = InstrumentGUIv2(auto_frequent_use="--frequent-use" in sys.argv)
     app.run()

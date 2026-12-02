@@ -161,6 +161,7 @@ A rewrite using ttkbootstrap (darkly theme) with a multi-window design instead o
 
 ### Key Design Decisions
 - Summary window stays open after "Open" click — allows launching multiple device windows
+- Summary window is compacted with module-level `compact_widgets()` (same as Frequent Use) and auto-sized by `_fit_window` (device list canvas sized to its rows); device rows + "not found" warning live in `self.rows_frame` and the button row (config/Rescan/Frequent Use/SCPI) sits below it, both inside the scrolling `inner_frame`; `_rescan` rebuilds only `rows_frame` and re-applies `compact_widgets(self.rows_frame)`
 - "Open" button auto-connects the device (calls `_connect()` on the window)
 - Each device window is self-contained with its own SCPI helpers (`_scpi_write`/`_scpi_query`)
 - Threaded operations for anything with delays (toggle output)
