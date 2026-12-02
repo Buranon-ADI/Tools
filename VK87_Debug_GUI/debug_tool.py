@@ -13,6 +13,7 @@ import sys
 import os
 import csv
 import time
+import subprocess
 from datetime import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -169,6 +170,7 @@ RAILS = ["A", "B", "C", "D"]
 
 DEVICE_RAIL_COUNT = {
     "0316": 3,
+    "0409": 4,
 }
 
 TELEMETRY_MEASUREMENTS = [
@@ -256,13 +258,14 @@ class DebugToolApp:
         self.device_name = ""
         self.fw_type = ""
         self.fw_signature = ""
-        self.svi3_rails = ["A", "B"]
+        self.svi3_rails = []
         self.svi3_version = ""
         self.pmbus_rails = RAILS[:]
         self.sfr_map = load_sfr_map()
         self.svi3_desc = load_svi3_descriptions()
         self.auto_refresh = False
         self.refresh_interval = 1000
+        self.restart_requested = False
 
         try:
             self._connect()
@@ -292,19 +295,9 @@ class DebugToolApp:
             self._log(f"Connected: {self.device_name} at 0x{self.address:02X} | FW: {self.fw_type} {self.fw_signature}")
 
         try:
-            self.controller.svi3.reset()
-            self.controller.svi3.initialize()
-            addresses = self.controller.svi3.search()
-            if len(addresses) >= 3:
-                self.controller.svi3.address.C = addresses[2]
-                if "C" not in self.svi3_rails:
-                    self.svi3_rails.append("C")
-            if len(addresses) >= 4:
-                self.controller.svi3.address.D = addresses[3]
-                if "D" not in self.svi3_rails:
-                    self.svi3_rails.append("D")
-            self.controller.svi3.reset()
-            self.controller.svi3.initialize()
+            n_found = self._enumerate_svi3()
+            addresses = list(range(1, n_found + 1))
+            self.svi3_rails = RAILS[:min(n_found, len(RAILS))]
             try:
                 data_0xC5 = self.controller.pmbus.read_block(address=self.address, register=0xC5)
                 svi3_mode = (int(data_0xC5[0]) >> 6) & 0x03
@@ -334,6 +327,7 @@ class DebugToolApp:
                 self.svi3_freq_entry.delete(0, "end")
                 self.svi3_freq_entry.insert(0, f"{freq_mhz:g}")
         except Exception as e:
+            self.svi3_rails = []
             self.svi3_version = "N/A"
             msg = f"SVI3 init warning: {e}"
             print(msg)
@@ -347,6 +341,39 @@ class DebugToolApp:
             self._log(f"Rail {rail}: set_page({page}) readback={readback} MISMATCH -- skipping")
             return False
         return True
+
+    def _log_connect(self, msg):
+        print(msg)
+        if hasattr(self, "log_text"):
+            self._log(msg)
+
+    # Enumeration walks the SVTI/SVTO daisy chain; a target not yet ready after reset
+    # truncates the count, so retry with reset + settle until all expected targets answer.
+    def _enumerate_svi3(self, max_attempts=5):
+        expected = len(self.pmbus_rails)
+        n_found = 0
+        for attempt in range(1, max_attempts + 1):
+            self.controller.svi3.reset()
+            time.sleep(0.01)
+            try:
+                self.controller.svi3.initialize()
+                n_found = int(self.controller.svi3._number_of_targets)
+            except Exception as e:
+                n_found = 0
+                self._log_connect(f"SVI3 enum attempt {attempt}: ERROR: {e}")
+            status = "OK" if n_found >= expected else "retry" if attempt < max_attempts else "GIVE UP"
+            self._log_connect(f"SVI3 enum attempt {attempt}: {n_found} devices (expected {expected}) -- {status}")
+            if n_found >= expected:
+                break
+            time.sleep(0.05)
+        if n_found < expected:
+            self._log_connect(f"SVI3 WARNING: only {n_found} of {expected} targets enumerated")
+        if n_found == 0:
+            raise ConnectionError("No SVI3 targets enumerated")
+        return n_found
+
+    def _pmbus_page_options(self):
+        return [f"{page} (Rail {rail})" for page, rail in enumerate(self.pmbus_rails)]
 
     def _detect_pmbus_rails(self):
         for substr, count in DEVICE_RAIL_COUNT.items():
@@ -379,6 +406,19 @@ class DebugToolApp:
         except Exception:
             return None
 
+    # Dongle must be released before the new process opens it, so spawn only after
+    # mainloop exits (see __main__).
+    def _restart(self):
+        self._log("Restarting GUI...")
+        self.auto_refresh = False
+        if self.controller is not None:
+            try:
+                self.controller.disconnect()
+            except Exception as e:
+                print(f"Disconnect error: {e}")
+        self.restart_requested = True
+        self.root.destroy()
+
     def _disconnect(self):
         if self.controller is None:
             self._log("Already disconnected")
@@ -393,7 +433,7 @@ class DebugToolApp:
         self.device_name = ""
         self.fw_type = ""
         self.fw_signature = ""
-        self.svi3_rails = ["A", "B"]
+        self.svi3_rails = []
         self.svi3_version = ""
         self.pmbus_rails = RAILS[:]
         self._update_status_bar()
@@ -406,10 +446,19 @@ class DebugToolApp:
                     self.controller.disconnect()
                 except Exception:
                     pass
-            self.svi3_rails = ["A", "B"]
+            self.svi3_rails = []
             self.svi3_version = ""
             self._connect()
             self._update_status_bar()
+            if hasattr(self, "svi3_rail_menu"):
+                self.svi3_rail_menu.configure(values=self.svi3_rails or ["--"])
+                if self.svi3_rail_var.get() not in self.svi3_rails:
+                    self.svi3_rail_var.set(self.svi3_rails[0] if self.svi3_rails else "--")
+            if hasattr(self, "pmbus_page_menu"):
+                options = self._pmbus_page_options()
+                self.pmbus_page_menu.configure(values=options)
+                if self.pmbus_page_var.get() not in options:
+                    self.pmbus_page_var.set(options[0])
             for rail in RAILS:
                 default = "on" if rail in self.pmbus_rails else "off"
                 if hasattr(self, "fault_rail_vars") and rail in self.fault_rail_vars:
@@ -449,21 +498,27 @@ class DebugToolApp:
         self.status_label.pack(side="left", padx=15, pady=10)
 
         ctk.CTkButton(
-            frame, text="Reconnect", width=90, height=28,
-            font=("Segoe UI", 11), command=self._reconnect,
-        ).pack(side="right", padx=15, pady=10)
+            frame, text="Restart", width=60, height=28,
+            font=("Segoe UI", 11), fg_color="#8e44ad", hover_color="#7d3c98",
+            command=self._restart,
+        ).pack(side="right", padx=(0, 10), pady=10)
 
         ctk.CTkButton(
-            frame, text="Disconnect", width=90, height=28,
+            frame, text="Reconnect", width=60, height=28,
+            font=("Segoe UI", 11), command=self._reconnect,
+        ).pack(side="right", padx=(0, 5), pady=10)
+
+        ctk.CTkButton(
+            frame, text="Disconnect", width=60, height=28,
             font=("Segoe UI", 11), fg_color="#e74c3c", hover_color="#c0392b",
             command=self._disconnect,
         ).pack(side="right", padx=(0, 5), pady=10)
 
         ctk.CTkButton(
-            frame, text="Set SVI3 Freq", width=100, height=28,
+            frame, text="Set SVI3 Freq", width=80, height=28,
             font=("Segoe UI", 11), fg_color="#2980b9", hover_color="#2471a3",
             command=self._svi3_set_bus_freq,
-        ).pack(side="right", padx=(0, 15), pady=10)
+        ).pack(side="right", padx=(0, 5), pady=10)
 
         ctk.CTkLabel(frame, text="MHz", font=("Segoe UI", 11),
                      text_color=COLOR_TEXT).pack(side="right", padx=(0, 5), pady=10)
@@ -727,8 +782,9 @@ class DebugToolApp:
 
         ctk.CTkLabel(row1, text="Page:", font=("Segoe UI", 11)).pack(side="left", padx=(0, 4))
         self.pmbus_page_var = ctk.StringVar(value="0 (Rail A)")
-        ctk.CTkOptionMenu(row1, values=["0 (Rail A)", "1 (Rail B)", "2 (Rail C)", "3 (Rail D)"],
-                          variable=self.pmbus_page_var, width=120).pack(side="left", padx=(0, 10))
+        self.pmbus_page_menu = ctk.CTkOptionMenu(row1, values=self._pmbus_page_options(),
+                                                 variable=self.pmbus_page_var, width=120)
+        self.pmbus_page_menu.pack(side="left", padx=(0, 10))
 
         ctk.CTkLabel(row1, text="Register:", font=("Segoe UI", 11)).pack(side="left", padx=(0, 4))
         self.pmbus_reg_entry = ctk.CTkEntry(row1, width=80, font=("Consolas", 11),
@@ -781,6 +837,129 @@ class DebugToolApp:
         ctk.CTkButton(row4, text="Send Byte", width=80, fg_color="#8e44ad",
                       hover_color="#7d3c98", command=self._pmbus_send_byte).pack(side="left")
 
+        self.pmbus_grid_frame = ctk.CTkFrame(top, fg_color="transparent")
+        self.pmbus_grid_frame.pack(fill="x", padx=10, pady=(0, 10))
+        self.pmbus_grid = None
+
+    # ── PMBus Block Byte Grid ─────────────────────────────────────────────
+    GRID_COLS = 8
+    GRID_EDIT_COLOR = "#e67e22"
+
+    def _pmbus_show_block_grid(self, page, reg, data):
+        for w in self.pmbus_grid_frame.winfo_children():
+            w.destroy()
+
+        orig = [int(b) for b in data]
+        rail = RAILS[page] if page < len(RAILS) else "?"
+        ctk.CTkLabel(self.pmbus_grid_frame,
+                     text=f"0x{reg:02X}  Page {page} (Rail {rail})  {len(orig)} bytes  -- edit cells, then Write Block",
+                     font=("Segoe UI", 10, "bold"), text_color="#5d6d7e").grid(
+            row=0, column=0, columnspan=self.GRID_COLS + 1, sticky="w", pady=(4, 2))
+
+        for c in range(self.GRID_COLS):
+            ctk.CTkLabel(self.pmbus_grid_frame, text=f"+{c}", font=("Consolas", 10),
+                         text_color="#7f8c8d").grid(row=1, column=c + 1, padx=2)
+
+        entries = []
+        for i, val in enumerate(orig):
+            r, c = divmod(i, self.GRID_COLS)
+            if c == 0:
+                ctk.CTkLabel(self.pmbus_grid_frame, text=f"[{i:2d}]", font=("Consolas", 10),
+                             text_color="#7f8c8d").grid(row=r + 2, column=0, padx=(0, 4), sticky="e")
+            var = ctk.StringVar(value=f"{val:02X}")
+            entry = ctk.CTkEntry(self.pmbus_grid_frame, width=40, height=24, textvariable=var,
+                                 font=("Consolas", 11), justify="center")
+            entry.grid(row=r + 2, column=c + 1, padx=2, pady=1)
+            var.trace_add("write", lambda *_, idx=i: self._pmbus_grid_mark(idx))
+            entries.append((entry, var))
+
+        default_border = entries[0][0].cget("border_color") if entries else None
+        btn_row = len(orig) // self.GRID_COLS + 3
+        btns = ctk.CTkFrame(self.pmbus_grid_frame, fg_color="transparent")
+        btns.grid(row=btn_row, column=0, columnspan=self.GRID_COLS + 1, sticky="w", pady=(6, 0))
+        ctk.CTkButton(btns, text="Revert", width=70, fg_color=COLOR_GRAY, text_color=COLOR_TEXT,
+                      hover_color="#a6acaf", command=self._pmbus_grid_revert).pack(side="left", padx=(0, 5))
+        ctk.CTkButton(btns, text="Write Block", width=100, fg_color="#e67e22",
+                      hover_color="#cf6d17", command=self._pmbus_grid_write).pack(side="left")
+
+        self.pmbus_grid = {"page": page, "reg": reg, "orig": orig,
+                           "entries": entries, "border": default_border}
+
+    def _pmbus_grid_parse(self, text):
+        text = text.strip()
+        if text.lower().startswith("0x"):
+            text = text[2:]
+        v = int(text, 16)
+        if not 0 <= v <= 0xFF:
+            raise ValueError
+        return v
+
+    def _pmbus_grid_mark(self, idx):
+        g = self.pmbus_grid
+        if g is None:
+            return
+        entry, var = g["entries"][idx]
+        try:
+            changed = self._pmbus_grid_parse(var.get()) != g["orig"][idx]
+            entry.configure(border_color=self.GRID_EDIT_COLOR if changed else g["border"])
+        except ValueError:
+            entry.configure(border_color=COLOR_RED)
+
+    def _pmbus_grid_revert(self):
+        g = self.pmbus_grid
+        for (entry, var), val in zip(g["entries"], g["orig"]):
+            var.set(f"{val:02X}")
+            entry.configure(border_color=g["border"])
+
+    def _pmbus_grid_write(self):
+        g = self.pmbus_grid
+        page, reg, orig = g["page"], g["reg"], g["orig"]
+        new = []
+        for i, (entry, var) in enumerate(g["entries"]):
+            try:
+                new.append(self._pmbus_grid_parse(var.get()))
+            except ValueError:
+                entry.configure(border_color=COLOR_RED)
+                self._log(f"PMBus Block Write reg=0x{reg:02X}: byte [{i}] '{var.get()}' is not a valid hex byte -- aborted")
+                return
+
+        changed = [i for i in range(len(new)) if new[i] != orig[i]]
+        if not changed:
+            self._log(f"PMBus Block Write page={page} reg=0x{reg:02X}: no bytes changed -- nothing written")
+            return
+
+        try:
+            self.controller.pmbus.set_page(page)
+            self.controller.pmbus.write_block(address=self.address, register=reg, data=new)
+            readback = [int(b) for b in self.controller.pmbus.read_block(address=self.address, register=reg)]
+        except Exception as e:
+            self._log(f"PMBus Block Write page={page} reg=0x{reg:02X} ERROR: {e}")
+            return
+
+        self._log(f"PMBus Block Write page={page} reg=0x{reg:02X} ({len(new)} bytes, {len(changed)} changed)")
+        self._log("  | Byte | Old  | New  | Readback | Status   |")
+        self._log("  |------|------|------|----------|----------|")
+        n_bad = 0
+        for i, (entry, var) in enumerate(g["entries"]):
+            rb = readback[i] if i < len(readback) else None
+            ok = rb == new[i]
+            if not ok:
+                n_bad += 1
+            if i in changed or not ok:
+                rb_str = f"0x{rb:02X}" if rb is not None else "--"
+                self._log(f"  | [{i:2d}] | 0x{orig[i]:02X} | 0x{new[i]:02X} | {rb_str:<8} | "
+                          f"{'OK' if ok else 'MISMATCH':<8} |")
+            if rb is not None:
+                var.set(f"{rb:02X}")
+        if len(readback) != len(new):
+            self._log(f"  Readback length {len(readback)} != written length {len(new)}")
+        self._log(f"PMBus Block Write reg=0x{reg:02X}: {'OK' if n_bad == 0 else f'{n_bad} byte(s) MISMATCH'}")
+
+        g["orig"] = readback[:len(new)] + new[len(readback):]
+        for i, (entry, var) in enumerate(g["entries"]):
+            ok = i < len(readback) and readback[i] == new[i]
+            entry.configure(border_color=g["border"] if ok else COLOR_RED)
+
     def _pmbus_get_page(self):
         return int(self.pmbus_page_var.get()[0])
 
@@ -821,6 +1000,7 @@ class DebugToolApp:
                 data = self.controller.pmbus.read_block(address=self.address, register=reg)
                 hex_str = " ".join(f"0x{int(b):02X}" for b in data)
                 line = f"PMBus Read  page={page} reg=0x{reg:02X} [block] -> [{hex_str}] ({len(data)} bytes)"
+                self._pmbus_show_block_grid(page, reg, data)
 
         except Exception as e:
             line = f"PMBus Read  page={page} reg=0x{reg:02X} ERROR: {e}"
@@ -940,8 +1120,9 @@ class DebugToolApp:
 
         ctk.CTkLabel(row1, text="Rail:", font=("Segoe UI", 11)).pack(side="left", padx=(0, 4))
         self.svi3_rail_var = ctk.StringVar(value="A")
-        ctk.CTkOptionMenu(row1, values=self.svi3_rails, variable=self.svi3_rail_var,
-                          width=80).pack(side="left", padx=(0, 10))
+        self.svi3_rail_menu = ctk.CTkOptionMenu(row1, values=self.svi3_rails or ["--"],
+                                                variable=self.svi3_rail_var, width=80)
+        self.svi3_rail_menu.pack(side="left", padx=(0, 10))
 
         ctk.CTkLabel(row1, text="Register:", font=("Segoe UI", 11)).pack(side="left", padx=(0, 4))
         reg_options = [f"0x{reg:02X} {name}" for reg, name in ALL_SVI3_REGISTERS.items()]
@@ -1484,6 +1665,17 @@ class DebugToolApp:
                 ocp_w = val * 4 * IOUT_FS[iout_code] / 512
                 rows.append(("0x28 OCP_WARN", f"0x{val:02X} -> {ocp_w:.1f} A"))
 
+            val = self._read_svi3_safe(0x29)
+            if val is None:
+                rows.append(("0x29 OCP_WARN_PULSE_DELAY", "NACK"))
+            else:
+                pulse = (val >> 3) & 0x1F
+                delay = val & 0x07
+                rows.append(("0x29 OCP_WARN_PULSE_DELAY", f"0x{val:02X} ({val:08b}b)"))
+                rows.append(("  WARN_MIN_PULSE [7:3]", f"{pulse} -> {pulse * 0.5:.1f} us"))
+                rows.append(("  FAULT_DELAY [2:0]",
+                             f"{delay} -> {'Instantaneous' if delay == 0 else f'{delay * 5} us'}"))
+
             val = self._read_svi3_safe(0x2A)
             if val is None:
                 rows.append(("0x2A VRHOT_THRESH", "NACK"))
@@ -1592,8 +1784,10 @@ class DebugToolApp:
     # Tab: 0xDE AMD Settings Control
     # ======================================================================
     DE_IOUT_MAX = [16, 32, 64, 128, 256, 512, 1024, 2048]
+    DE_IOUT_GAIN = [10, 10, 10, 10, 10, 10, 5, 2.5]
     DE_SLEW_MAP = {0: "2.5", 1: "10", 2: "20", 3: "40"}
     DE_OCL_SLOPE = ["1/8", "1/4", "1/2", "1", "2", "4", "8", "16"]
+    DE_IOUT_SCALE_LABEL = "  IOUT_SCALE [2:0]"
 
     def _build_de_settings_tab(self, parent):
         top = ctk.CTkFrame(parent, fg_color=COLOR_CARD_BG, corner_radius=10)
@@ -1611,6 +1805,12 @@ class DebugToolApp:
             ctk.CTkSwitch(top, text="", variable=var,
                           onvalue="on", offvalue="off",
                           width=40).pack(side="left", padx=(2, 0), pady=10)
+
+        self.de_vren_label = ctk.CTkLabel(top, text="VREN: not read", font=("Consolas", 11, "bold"),
+                                          text_color=COLOR_TEXT)
+        self.de_vren_label.pack(side="right", padx=10, pady=10)
+        ctk.CTkButton(top, text="Check VREN", width=90,
+                      command=self._de_check_vren).pack(side="right", padx=(10, 0), pady=10)
 
         self.de_settings_header = ctk.CTkFrame(parent, fg_color=COLOR_CARD_BG, corner_radius=8)
         self.de_settings_header.pack(fill="x", padx=8, pady=(0, 0))
@@ -1646,6 +1846,8 @@ class DebugToolApp:
             self._log(f"0xDE Rail {rail}: {hex_str}")
             rail_data[rail] = self._decode_de(data)
 
+        self._de_check_vren()
+
         for widget in self.de_settings_header.winfo_children():
             widget.destroy()
         self.de_settings_header.grid_columnconfigure(0, weight=2)
@@ -1676,11 +1878,84 @@ class DebugToolApp:
 
             for i, rail in enumerate(rails):
                 val = rail_data[rail][row_idx][1] if row_idx < len(rail_data[rail]) else ""
+                rail_label = rail_data[rail][row_idx][0] if row_idx < len(rail_data[rail]) else ""
+                if rail_label == self.DE_IOUT_SCALE_LABEL:
+                    menu = ctk.CTkOptionMenu(
+                        row_frame, values=self._de_iout_scale_options(), width=190, height=22,
+                        font=("Consolas", 9),
+                        command=lambda choice, r=rail: self._de_write_iout_scale(r, choice))
+                    menu.set(val)
+                    menu.grid(row=0, column=i + 1, padx=8, pady=1, sticky="w")
+                    continue
                 ctk.CTkLabel(row_frame, text=val, font=("Consolas", 9),
                              text_color=COLOR_TEXT).grid(
                     row=0, column=i + 1, padx=8, pady=2, sticky="w")
 
         self._log(f"0xDE Settings: read {len(rails)} rails, {num_rows} rows")
+
+    def _de_iout_scale_options(self):
+        return [self._de_iout_scale_str(code) for code in range(len(self.DE_IOUT_MAX))]
+
+    def _de_iout_scale_str(self, code):
+        return f"{code:03b} -> {self.DE_IOUT_MAX[code]} A ({self.DE_IOUT_GAIN[code]:.1f}uA/A)"
+
+    # VREN state comes from 0xF9 byte0 bit6 (oen_filt, filtered enable input).
+    def _read_vren(self, rail):
+        if not self._set_page_checked(RAILS.index(rail), rail):
+            return None
+        try:
+            f9 = self.controller.pmbus.read_block(address=self.address, register=0xF9)
+        except Exception as e:
+            self._log(f"0xF9 Rail {rail}: read ERROR: {e}")
+            return None
+        return bool((int(f9[0]) >> 6) & 1), int(f9[0])
+
+    def _de_check_vren(self):
+        rails = [r for r in RAILS if r in self.pmbus_rails]
+        parts = []
+        any_high = False
+        any_err = False
+        for rail in rails:
+            res = self._read_vren(rail)
+            if res is None:
+                parts.append(f"{rail}=ERR")
+                any_err = True
+                continue
+            high, b0 = res
+            any_high |= high
+            parts.append(f"{rail}={'HIGH' if high else 'LOW'}")
+            self._log(f"0xF9 Rail {rail}: Byte0 0x{b0:02X} -> oen_filt[6]={int(high)} VREN {'HIGH' if high else 'LOW'}")
+        if any_high:
+            note, color = "0xDE LOCKED", COLOR_RED
+        elif any_err:
+            note, color = "check failed", COLOR_RED
+        else:
+            note, color = "0xDE writable", COLOR_GREEN
+        self.de_vren_label.configure(text=f"VREN: {' '.join(parts)} -- {note}", text_color=color)
+
+    def _de_write_iout_scale(self, rail, choice):
+        new_code = self._de_iout_scale_options().index(choice)
+        res = self._read_vren(rail)
+        if res is None or res[0]:
+            state = "unknown" if res is None else "HIGH"
+            self._log(f"0xDE Rail {rail}: IOUT_SCALE write BLOCKED -- VREN {state}, pull VREN low first")
+            self.root.after(0, self._de_settings_read_all)
+            return
+        try:
+            data = [int(b) for b in self.controller.pmbus.read_block(address=self.address, register=0xDE)]
+            old_b0 = data[0]
+            data[0] = (old_b0 & ~0x07) | new_code
+            self.controller.pmbus.write_block(address=self.address, register=0xDE, data=data)
+            rb_b0 = int(self.controller.pmbus.read_block(address=self.address, register=0xDE)[0])
+        except Exception as e:
+            self._log(f"0xDE Rail {rail}: IOUT_SCALE write ERROR: {e}")
+            return
+        old_code = old_b0 & 0x07
+        status = "OK" if (rb_b0 & 0x07) == new_code else "MISMATCH"
+        self._log(f"0xDE Rail {rail}: IOUT_SCALE {self._de_iout_scale_str(old_code)} -> "
+                  f"{self._de_iout_scale_str(new_code)} | Byte0 0x{old_b0:02X} -> 0x{data[0]:02X} "
+                  f"| Readback 0x{rb_b0:02X} {status}")
+        self.root.after(0, self._de_settings_read_all)
 
     def _decode_de(self, d):
         rows = []
@@ -1689,7 +1964,7 @@ class DebugToolApp:
 
         # Byte 0
         rows.append(("Byte 0 -- IOUT Scale / PS Config", f"0x{d[0]:02X}"))
-        rows.append(("  IOUT_SCALE [2:0]", f"{iout_code:03b} -> {iout_max} A"))
+        rows.append((self.DE_IOUT_SCALE_LABEL, self._de_iout_scale_str(iout_code)))
         rows.append(("  bst_rfresh_pls [6]", "Variable" if (d[0] >> 6) & 1 else "Fixed"))
 
         # Byte 1
@@ -2221,3 +2496,5 @@ class DebugToolApp:
 if __name__ == "__main__":
     app = DebugToolApp()
     app.run()
+    if app.restart_requested:
+        subprocess.Popen([sys.executable] + sys.argv)
