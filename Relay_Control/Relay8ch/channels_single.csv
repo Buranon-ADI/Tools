@@ -1,5 +1,6 @@
 pin,note,delay_ms,interlock
 0,block,50,
+addr,0,,
 2,VREN_A,500,
 3,VREN_B,500,
 4,VREN_C,500,
