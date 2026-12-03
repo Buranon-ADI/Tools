@@ -11,6 +11,8 @@ CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "channels
 PINS            = list(range(2, 10))
 INTERLOCK_NONE  = "-"
 INTERLOCK_OPTS  = [INTERLOCK_NONE] + [str(i) for i in range(1, 9)]
+ADDRESSES       = ["0", "1", "2", "3"]
+ADDR_DEFAULT    = "0"
 
 GREEN       = "#2fa572"
 GREEN_HOVER = "#268a5f"
@@ -109,6 +111,7 @@ class RelayApp(ctk.CTk):
 
         self.ser = None
         self.port = None
+        self.addr = ADDR_DEFAULT
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
@@ -132,6 +135,11 @@ class RelayApp(ctk.CTk):
 
         conn = ctk.CTkFrame(bar, fg_color="transparent")
         conn.grid(row=0, column=1, sticky="e", padx=4)
+        ctk.CTkLabel(conn, text="Addr", text_color=MUTED).pack(side="left", padx=(0, 2))
+        self.addr_menu = ctk.CTkOptionMenu(conn, values=ADDRESSES, width=44, height=22,
+                                           command=self.select_address)
+        self.addr_menu.set(self.addr)
+        self.addr_menu.pack(side="left", padx=(0, 6))
         self.port_menu = ctk.CTkOptionMenu(conn, values=[""], width=72, height=22)
         self.port_menu.pack(side="left", padx=2)
         ctk.CTkButton(conn, text="↻", width=22, height=22, command=self.refresh_ports).pack(side="left", padx=2)
@@ -228,10 +236,15 @@ class RelayApp(ctk.CTk):
             return False
         parts = response.split(",")
         addr = parts[1].strip() if len(parts) > 1 else "0"
+        if addr != self.addr:
+            s.close()
+            self.log(f"{port}: addr {addr}, expected addr {self.addr} -- skipped")
+            return False
         self.ser = s
         self.port = port
         self.port_menu.set(port)
         self.connect_btn.configure(text="Disconnect")
+        self.addr_menu.configure(state="disabled")
         for card in self.cards.values():
             card.set_enabled(True)
             card.show_state(False)
@@ -262,7 +275,7 @@ class RelayApp(ctk.CTk):
         if not ports:
             self.log("No COM ports found")
             return
-        self.log(f"Scanning {len(ports)} port(s): {', '.join(ports)}")
+        self.log(f"Scanning {len(ports)} port(s) for addr {self.addr}: {', '.join(ports)}")
         self.set_status("Scanning...", GRAY)
         self.update()
         for _ in range(2):
@@ -273,7 +286,7 @@ class RelayApp(ctk.CTk):
                 except (serial.SerialException, OSError, ValueError) as e:
                     self.log(f"{port}: failed ({e})")
                 self.update()
-        self.set_status("No device found", RED)
+        self.set_status(f"Addr {self.addr} not found", RED)
 
     def disconnect(self):
         if self.ser and self.ser.is_open:
@@ -282,6 +295,7 @@ class RelayApp(ctk.CTk):
         self.ser = None
         self.port = None
         self.connect_btn.configure(text="Connect")
+        self.addr_menu.configure(state="normal")
         for card in self.cards.values():
             card.set_enabled(False)
             card.show_state(False)
@@ -396,11 +410,22 @@ class RelayApp(ctk.CTk):
         self.refresh_ports()
         self.log("[Reset USB] Done. Click Auto Detect to reconnect.")
 
+    def select_address(self, addr):
+        if addr == self.addr:
+            return
+        self.log(f"Addr {self.addr} -> {addr}")
+        self.addr = addr
+
     def load_config(self):
         if not os.path.exists(CONFIG_FILE):
             return
         with open(CONFIG_FILE, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
+                if row["pin"] == "addr":
+                    if row.get("note") in ADDRESSES:
+                        self.addr = row["note"]
+                        self.addr_menu.set(self.addr)
+                    continue
                 pin = int(row["pin"])
                 if pin == 0:
                     self.mode.set("Auto-off" if row.get("note") == "auto_off" else "Block")
@@ -428,6 +453,7 @@ class RelayApp(ctk.CTk):
                 "delay_ms": self.interlock_delay.get(),
                 "interlock": "",
             })
+            writer.writerow({"pin": "addr", "note": self.addr, "delay_ms": "", "interlock": ""})
             for pin, card in self.cards.items():
                 writer.writerow({
                     "pin": pin,
